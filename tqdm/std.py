@@ -16,6 +16,22 @@ from time import time
 from warnings import warn
 from weakref import WeakSet
 
+# Try to import psutil for system metrics collection
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
+# Try to import TensorFlow/Keras for LSTM model
+try:
+    import numpy as np
+    from tensorflow.keras.models import Sequential
+    from tensorflow.keras.layers import LSTM, Dense, Attention, Input, concatenate
+    from tensorflow.keras.models import Model
+    KERAS_AVAILABLE = True
+except ImportError:
+    KERAS_AVAILABLE = False
+
 from ._monitor import TMonitor
 from .utils import (
     CallbackIOWrapper, Comparable, DisableOnWriteError, FormatReplace, SimpleTextIOWrapper,
@@ -570,7 +586,13 @@ class tqdm(Comparable):
         except TypeError:
             pass
 
-        remaining = (total - n) / rate if rate and total else 0
+        # Try LSTM prediction first
+        predicted_remaining = self._predict_remaining_time()
+        if predicted_remaining is not None:
+            remaining = predicted_remaining
+        else:
+            # Fall back to default ETA calculation
+            remaining = (total - n) / rate if rate and total else 0
         remaining_str = tqdm.format_interval(remaining) if rate else '?'
         try:
             eta_dt = (datetime.now() + timedelta(seconds=remaining)
@@ -1082,8 +1104,33 @@ class tqdm(Comparable):
                 self.postfix = postfix
 
         # Init the iterations counters
-        self.last_print_n = initial
         self.n = initial
+        self.last_print_n = self.n
+        self.start_t = self._time()
+        self.last_print_t = self.start_t
+
+        # Data collection for progress prediction
+        self.data_collection = []
+        self.task_type = None  # CPU密集型/IO密集型
+        self.model = None  # LSTM模型
+        self.model_trained = False
+        self.prediction_error = 0.0
+
+        # System metrics collection
+        self.system_metrics = []
+        self.metrics_interval = 0.5  # 收集系统指标的时间间隔
+        self.last_metrics_time = self.start_t
+
+        # Adaptive display settings
+        self.system_load_threshold = 0.8  # 系统负载阈值
+        self.user_focus_threshold = 300  # 用户专注度阈值（秒）
+        self.last_user_activity = self.start_t
+        self.display_mode = 'normal'  # normal/detailed/minimal
+        self.terminal_size = None  # 终端窗口尺寸
+
+        # Initialize LSTM model if Keras is available
+        if KERAS_AVAILABLE:
+            self._init_lstm_model()
 
         # if nested, at initial sp() call we replace '\r' by '\n' to
         # not overwrite the outer progress bar
@@ -1101,6 +1148,36 @@ class tqdm(Comparable):
         self.last_print_t = self._time()
         # NB: Avoid race conditions by setting start_t at the very end of init
         self.start_t = self.last_print_t
+
+    def _init_lstm_model(self):
+        """
+        Initialize LSTM model with attention mechanism for progress prediction
+        """
+        try:
+            # Input layer: multi-dimensional features
+            inputs = Input(shape=(None, 15))  # 15 dimensions of input features
+            
+            # LSTM layer
+            lstm_out = LSTM(64, return_sequences=True)(inputs)
+            
+            # Attention layer
+            attention = Attention()([lstm_out, lstm_out])
+            
+            # Concatenate LSTM output and attention output
+            concat = concatenate([lstm_out, attention])
+            
+            # Flatten and dense layers
+            flat = Dense(32, activation='relu')(concat)
+            output = Dense(1, activation='linear')(flat)
+            
+            # Create model
+            self.model = Model(inputs=inputs, outputs=output)
+            self.model.compile(optimizer='adam', loss='mse')
+            self.model_trained = False
+        except Exception as e:
+            print(f"Error initializing LSTM model: {e}")
+            self.model = None
+            self.model_trained = False
 
     def __bool__(self):
         if self.total is not None:
@@ -1233,6 +1310,10 @@ class tqdm(Comparable):
             cur_t = self._time()
             dt = cur_t - self.last_print_t
             if dt >= self.mininterval and cur_t >= self.start_t + self.delay:
+                # Collect data for progress prediction
+                self._collect_data(cur_t, dt, n)
+                # Collect system metrics
+                self._collect_system_metrics(cur_t)
                 cur_t = self._time()
                 dn = self.n - self.last_print_n  # >= n
                 if self.smoothing and dt and dn:
@@ -1261,6 +1342,201 @@ class tqdm(Comparable):
                 self.last_print_n = self.n
                 self.last_print_t = cur_t
                 return True
+
+    def _collect_data(self, cur_t, dt, dn):
+        """
+        Collect iteration features for progress prediction
+        """
+        elapsed = cur_t - self.start_t
+        iteration_time = dt / dn if dn > 0 else 0
+        progress = self.n / self.total if self.total is not None else 0
+        remaining = (self.total - self.n) * iteration_time if self.total is not None and iteration_time > 0 else 0
+        
+        # Collect 15 dimensions of data as mentioned in the model
+        data_point = {
+            'n': self.n,
+            'total': self.total if self.total is not None else 0,
+            'progress': progress,
+            'elapsed': elapsed,
+            'iteration_time': iteration_time,
+            'remaining': remaining,
+            'dn': dn,
+            'dt': dt,
+            'mininterval': self.mininterval,
+            'maxinterval': self.maxinterval,
+            'miniters': self.miniters,
+            'smoothing': self.smoothing,
+            'dynamic_miniters': 1 if self.dynamic_miniters else 0,
+            'unit_scale': 1 if self.unit_scale else 0,
+            'dynamic_ncols': 1 if self.dynamic_ncols else 0
+        }
+        
+        self.data_collection.append(data_point)
+
+    def _collect_system_metrics(self, cur_t):
+        """
+        Collect system resources and environment parameters
+        """
+        if not psutil or cur_t - self.last_metrics_time < self.metrics_interval:
+            return
+            
+        try:
+            # CPU metrics
+            cpu_percent = psutil.cpu_percent()
+            cpu_count = psutil.cpu_count()
+            
+            # Memory metrics
+            memory = psutil.virtual_memory()
+            memory_percent = memory.percent
+            memory_used = memory.used
+            memory_available = memory.available
+            
+            # Disk metrics
+            disk = psutil.disk_usage('/')
+            disk_percent = disk.percent
+            disk_used = disk.used
+            disk_free = disk.free
+            
+            # Disk IO metrics
+            disk_io = psutil.disk_io_counters()
+            disk_read_bytes = disk_io.read_bytes
+            disk_write_bytes = disk_io.write_bytes
+            
+            # Network metrics
+            network_io = psutil.net_io_counters()
+            network_sent_bytes = network_io.bytes_sent
+            network_recv_bytes = network_io.bytes_recv
+            
+            metrics = {
+                'timestamp': cur_t,
+                'cpu_percent': cpu_percent,
+                'cpu_count': cpu_count,
+                'memory_percent': memory_percent,
+                'memory_used': memory_used,
+                'memory_available': memory_available,
+                'disk_percent': disk_percent,
+                'disk_used': disk_used,
+                'disk_free': disk_free,
+                'disk_read_bytes': disk_read_bytes,
+                'disk_write_bytes': disk_write_bytes,
+                'network_sent_bytes': network_sent_bytes,
+                'network_recv_bytes': network_recv_bytes
+            }
+            
+            self.system_metrics.append(metrics)
+            self.last_metrics_time = cur_t
+            
+            # Determine task type based on CPU/IO usage
+            if len(self.system_metrics) > 10:
+                avg_cpu = sum(m['cpu_percent'] for m in self.system_metrics[-10:]) / 10
+                avg_disk_io = sum(m['disk_read_bytes'] + m['disk_write_bytes'] for m in self.system_metrics[-10:]) / 10
+                
+                if avg_cpu > 70:
+                    self.task_type = 'CPU-intensive'
+                elif avg_disk_io > 1000000:  # 1MB/s
+                    self.task_type = 'IO-intensive'
+                else:
+                    self.task_type = 'mixed'
+                    
+        except Exception as e:
+            # Ignore any errors in system metrics collection
+            pass
+
+    def _predict_remaining_time(self):
+        """
+        Predict remaining time using LSTM model with attention mechanism
+        """
+        if not KERAS_AVAILABLE or not self.model or len(self.data_collection) < 20:
+            # Fall back to default ETA calculation
+            return None
+            
+        try:
+            # Prepare input data
+            data = []
+            for point in self.data_collection[-20:]:  # Use last 20 data points
+                data.append([
+                    point['n'],
+                    point['total'],
+                    point['progress'],
+                    point['elapsed'],
+                    point['iteration_time'],
+                    point['remaining'],
+                    point['dn'],
+                    point['dt'],
+                    point['mininterval'],
+                    point['maxinterval'],
+                    point['miniters'],
+                    point['smoothing'],
+                    point['dynamic_miniters'],
+                    point['unit_scale'],
+                    point['dynamic_ncols']
+                ])
+            
+            # Reshape data for LSTM: (samples, timesteps, features)
+            X = np.array(data).reshape(1, 20, 15)
+            
+            # Predict remaining time
+            y_pred = self.model.predict(X, verbose=0)
+            remaining_time = max(0, float(y_pred[0][0]))
+            
+            # Calculate prediction error
+            if len(self.data_collection) > 1:
+                actual_remaining = self.data_collection[-1]['remaining']
+                if actual_remaining > 0:
+                    self.prediction_error = abs(remaining_time - actual_remaining) / actual_remaining
+            
+            return remaining_time
+        except Exception as e:
+            print(f"Error predicting remaining time: {e}")
+            return None
+
+    def _update_display_mode(self):
+        """
+        Update display mode based on system load and user activity
+        """
+        cur_t = self._time()
+        
+        # Check system load
+        system_load_high = False
+        if psutil:
+            try:
+                cpu_percent = psutil.cpu_percent()
+                memory_percent = psutil.virtual_memory().percent
+                system_load_high = cpu_percent > self.system_load_threshold * 100 or memory_percent > self.system_load_threshold * 100
+            except Exception:
+                pass
+        
+        # Check user activity (simplified - in real implementation, we'd monitor mouse/keyboard)
+        user_active = cur_t - self.last_user_activity < self.user_focus_threshold
+        
+        # Update display mode
+        if system_load_high:
+            self.display_mode = 'minimal'  # Only show percentage and remaining time
+        elif not user_active:
+            self.display_mode = 'detailed'  # Show resource usage curves and iteration speed波动图
+        else:
+            self.display_mode = 'normal'  # Default display
+        
+        # Check terminal size and adjust layout if needed
+        self._check_terminal_size()
+
+    def _check_terminal_size(self):
+        """
+        Check terminal window size and adjust progress bar layout
+        """
+        try:
+            import shutil
+            terminal_size = shutil.get_terminal_size()
+            self.terminal_size = terminal_size
+            
+            # If terminal width is too small, switch to vertical layout
+            if terminal_size.columns < 50:
+                self.bar_format = '{desc}: {percentage:3.0f}%\nRemaining: {remaining}'
+            else:
+                # Restore default bar format
+                self.bar_format = None
+        except Exception:
+            pass
 
     def close(self):
         """Cleanup and (if leave=False) close the progressbar."""
