@@ -8,13 +8,16 @@ from .std import (
     TqdmTypeError, TqdmWarning, tqdm, trange)
 from .version import __version__
 
+# Distributed module
+from . import distributed
+
 __all__ = ['tqdm', 'tqdm_gui', 'trange', 'tgrange', 'tqdm_pandas',
            'tqdm_notebook', 'tnrange', 'main', 'TMonitor',
            'TqdmTypeError', 'TqdmKeyError',
            'TqdmWarning', 'TqdmDeprecationWarning',
            'TqdmExperimentalWarning',
            'TqdmMonitorWarning', 'TqdmSynchronisationWarning',
-           '__version__']
+           '__version__', 'distributed']
 
 
 def tqdm_notebook(*args, **kwargs):  # pragma: no cover

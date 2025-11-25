@@ -78,6 +78,12 @@ Latest PyPI stable release
 
     pip install tqdm
 
+To use the distributed functionality, install with the ``distributed`` extra:
+
+.. code:: sh
+
+    pip install tqdm[distributed]
+
 Latest development release on GitHub
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -96,6 +102,13 @@ Latest Conda release
 
 .. code:: sh
 
+    conda install -c conda-forge tqdm
+
+To use the distributed functionality with Conda:
+
+.. code:: sh
+
+    conda install -c conda-forge redis-py
     conda install -c conda-forge tqdm
 
 Latest Snapcraft release
