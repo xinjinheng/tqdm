@@ -89,6 +89,7 @@ discord = ["requests"]
 slack = ["slack-sdk"]
 telegram = ["requests"]
 notebook = ["ipywidgets>=6"]
+distributed = ["redis>=7.0"]
 
 [project.scripts]
 tqdm = "tqdm.cli:main"
